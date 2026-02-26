@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 from verl.base_config import BaseConfig
 
-__all__ = ["AlgoConfig", "FilterGroupsConfig", "KLControlConfig", "RolloutCorrectionConfig"]
+__all__ = ["AlgoConfig", "FilterGroupsConfig", "KLControlConfig", "RolloutCorrectionConfig", "RolloutSelectionConfig"]
 
 
 @dataclass
@@ -565,6 +565,32 @@ class RolloutCorrectionConfig(BaseConfig):
 
 
 @dataclass
+class RolloutSelectionConfig(BaseConfig):
+    """Configuration for rollout over-sampling and selection.
+
+    When enabled (multiplier > 1), each prompt generates `n * multiplier` responses
+    during rollout, then a selection strategy picks the best `n` responses per prompt
+    for actor training. This allows exploring a wider response space while keeping
+    training cost constant.
+
+    Args:
+        multiplier (int): Over-sampling multiplier. Each prompt generates
+            `rollout.n * multiplier` responses during rollout, then `rollout.n`
+            are selected for training. Set to 1 to disable (default).
+        strategy (str): Selection strategy name. Available strategies:
+            - "max_reward": Keep top-n responses with highest reward (default).
+            - "min_reward": Keep bottom-n responses with lowest reward.
+            - "random": Randomly select n responses (baseline/ablation).
+            - "diverse_reward": Keep evenly-spaced responses by reward rank.
+            Custom strategies can be registered via
+            `verl.trainer.ppo.rollout_selection.register_selection_strategy`.
+    """
+
+    multiplier: int = 1
+    strategy: str = "max_reward"
+
+
+@dataclass
 class AlgoConfig(BaseConfig):
     """Configuration for the algorithm.
 
@@ -612,3 +638,7 @@ class AlgoConfig(BaseConfig):
     # Rollout Correction: corrects off-policy issues (policy mismatch, model staleness, distribution shifts)
     # Set to None to disable, use RolloutCorrectionConfig presets (e.g., .tis(), .mis()), or pass dict
     rollout_correction: Optional[RolloutCorrectionConfig] = None
+    # Rollout Selection: over-sample rollouts and select a subset for training
+    # When multiplier=1 (default), selection is disabled.  Set multiplier > 1 to enable:
+    # generates rollout.n * multiplier responses, selects rollout.n for training.
+    rollout_selection: RolloutSelectionConfig = field(default_factory=RolloutSelectionConfig)

@@ -20,9 +20,11 @@ This trainer supports model-agonistic model initialization with huggingface
 
 import json
 import os
+import time
 import uuid
 from collections import defaultdict
 from copy import deepcopy
+from datetime import datetime
 from pprint import pprint
 from typing import Any, Optional
 
@@ -914,6 +916,53 @@ class RayPPOTrainer:
         with open(local_latest_checkpointed_iteration, "w") as f:
             f.write(str(self.global_steps))
 
+    def _save_checkpoint_timed(self):
+        """Save a time-based checkpoint to a separate directory.
+
+        Unlike step-based checkpoints (``global_step_N``), these are saved
+        periodically based on wall-clock time and stored in a dedicated
+        directory tree named by timestamp, e.g.::
+
+            <timed_ckpt_dir>/ckpt_20260224_153012_step42/actor
+
+        This provides a safety net independent of step frequency.
+        """
+        from verl.utils.fs import local_mkdir_safe
+
+        timed_ckpt_dir = self.config.trainer.get(
+            "timed_checkpoint_dir",
+            os.path.join(self.config.trainer.default_local_dir, "timed_checkpoints"),
+        )
+
+        timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # Use global_step_ prefix in folder name so that the standard
+        # _load_checkpoint / resume_from_path parser can extract the step
+        # number via ``path.split("global_step_")[-1]``.
+        folder_name = f"ckpt_{timestamp_str}_global_step_{self.global_steps}"
+        local_folder = os.path.join(timed_ckpt_dir, folder_name)
+
+        print(f"[timed checkpoint] Saving to {local_folder}")
+        actor_local_path = os.path.join(local_folder, "actor")
+
+        # Keep ALL timed checkpoints (no deletion) for later evaluation
+        self.actor_rollout_wg.save_checkpoint(
+            actor_local_path, None, self.global_steps, max_ckpt_to_keep=None
+        )
+
+        if self.use_critic:
+            critic_local_path = os.path.join(local_folder, str(Role.Critic))
+            self.critic_wg.save_checkpoint(
+                critic_local_path, None, self.global_steps, max_ckpt_to_keep=None
+            )
+
+        # Save dataloader state
+        local_mkdir_safe(local_folder)
+        dataloader_local_path = os.path.join(local_folder, "data.pt")
+        dataloader_state_dict = self.train_dataloader.state_dict()
+        torch.save(dataloader_state_dict, dataloader_local_path)
+
+        print(f"[timed checkpoint] Saved at step {self.global_steps} → {local_folder}")
+
     def _load_checkpoint(self):
         if self.config.trainer.resume_mode == "disable":
             return 0
@@ -1263,6 +1312,10 @@ class RayPPOTrainer:
         last_val_metrics = None
         self.max_steps_duration = 0
 
+        # Time-based checkpoint: save every N seconds (default 3600 = 1 hour)
+        self._timed_ckpt_interval = self.config.trainer.get("timed_checkpoint_interval", 3600)
+        self._last_timed_ckpt_time = time.monotonic()
+
         prev_step_profile = False
         curr_step_profile = (
             self.global_steps in self.config.global_profiler.steps
@@ -1294,10 +1347,17 @@ class RayPPOTrainer:
 
                 gen_batch = self._get_gen_batch(batch)
 
+                # Determine effective rollout repeat count
+                # When rollout_selection.multiplier > 1, over-sample by that factor
+                rollout_n = self.config.actor_rollout_ref.rollout.n
+                rollout_selection_config = self.config.algorithm.rollout_selection
+                rollout_multiplier = rollout_selection_config.get("multiplier", 1)
+                effective_rollout_n = rollout_n * rollout_multiplier
+
                 # pass global_steps to trace
                 gen_batch.meta_info["global_steps"] = self.global_steps
                 gen_batch_output = gen_batch.repeat(
-                    repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True
+                    repeat_times=effective_rollout_n, interleave=True
                 )
 
                 is_last_step = self.global_steps >= self.total_training_steps
@@ -1343,7 +1403,7 @@ class RayPPOTrainer:
 
                             del rm_scores, gen_baseline_batch, gen_baseline_output
                     # repeat to align with repeated responses in rollout
-                    batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
+                    batch = batch.repeat(repeat_times=effective_rollout_n, interleave=True)
                     batch = batch.union(gen_batch_output)
 
                     if "response_mask" not in batch.batch.keys():
@@ -1372,6 +1432,64 @@ class RayPPOTrainer:
 
                         # extract reward_tensor and reward_extra_infos_dict for training
                         reward_tensor, reward_extra_infos_dict = extract_reward(batch)
+
+                    # Rollout selection: reduce over-sampled rollouts to target size
+                    # This happens after reward computation but before old_log_prob / advantage
+                    # to avoid wasting compute on samples that will be discarded.
+                    if rollout_multiplier > 1:
+                        with marked_timer("rollout_selection", timing_raw, color="magenta"):
+                            from verl.trainer.ppo.rollout_selection import select_rollouts
+
+                            selection_strategy = rollout_selection_config.get("strategy", "max_reward")
+                            pre_select_size = len(batch)
+
+                            # Reuse already-extracted reward_tensor to pre-compute
+                            # scalar rewards, avoiding redundant rm_scores.sum(-1)
+                            # inside SelectionContext.
+                            precomputed = {
+                                "reward_scores": reward_tensor.sum(dim=-1),
+                            }
+                            batch = select_rollouts(
+                                batch=batch,
+                                n_keep_per_prompt=rollout_n,
+                                strategy=selection_strategy,
+                                precomputed=precomputed,
+                                tokenizer=self.tokenizer,
+                            )
+                            post_select_size = len(batch)
+
+                            # batch[selected] has already sliced all tensor and
+                            # non-tensor fields — read reward data directly from
+                            # the reduced batch instead of calling extract_reward
+                            # again.
+                            reward_tensor = batch.batch["rm_scores"]
+                            reward_extra_keys = batch.meta_info.get(
+                                "reward_extra_keys", []
+                            )
+                            reward_extra_infos_dict = {
+                                key: batch.non_tensor_batch[key]
+                                for key in reward_extra_keys
+                            }
+
+                            # Recompute metadata for the reduced batch
+                            batch.meta_info["global_token_num"] = torch.sum(
+                                batch.batch["attention_mask"], dim=-1
+                            ).tolist()
+                            images_seqlens_sel = []
+                            for mmi in batch.non_tensor_batch["multi_modal_inputs"]:
+                                if "image_grid_thw" not in mmi.keys():
+                                    continue
+                                images_seqlens_sel.extend(
+                                    mmi["images_seqlens"].tolist()
+                                )
+                            batch.meta_info["images_seqlens"] = images_seqlens_sel
+
+                            metrics.update({
+                                "rollout_selection/pre_select_size": pre_select_size,
+                                "rollout_selection/post_select_size": post_select_size,
+                                "rollout_selection/strategy": selection_strategy,
+                                "rollout_selection/multiplier": rollout_multiplier,
+                            })
 
                     # Operating Mode Selection:
                     # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
@@ -1515,6 +1633,14 @@ class RayPPOTrainer:
                                 print("Force saving checkpoint: ESI instance expiration approaching.")
                             with marked_timer("save_checkpoint", timing_raw, color="green"):
                                 self._save_checkpoint()
+
+                        # Time-based checkpoint: save if enough wall-clock time has elapsed
+                        if self._timed_ckpt_interval > 0:
+                            elapsed = time.monotonic() - self._last_timed_ckpt_time
+                            if elapsed >= self._timed_ckpt_interval:
+                                with marked_timer("save_checkpoint_timed", timing_raw, color="green"):
+                                    self._save_checkpoint_timed()
+                                self._last_timed_ckpt_time = time.monotonic()
 
                         # update weights from trainer to rollout
                         with marked_timer("update_weights", timing_raw, color="red"):
